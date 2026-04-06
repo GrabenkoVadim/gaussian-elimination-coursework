@@ -11,7 +11,7 @@ public class GaussianEliminationParallel implements LinearSystemSolver {
     private final ParallelGaussConfig config;
 
     public GaussianEliminationParallel(int threadCount) {
-        this(new ParallelGaussConfig(threadCount, 64, 64));
+        this(new ParallelGaussConfig(threadCount, 64, 128, true, 256));
     }
 
     public GaussianEliminationParallel(ParallelGaussConfig config) {
@@ -28,7 +28,7 @@ public class GaussianEliminationParallel implements LinearSystemSolver {
 
         try {
             forwardEliminationParallel(a, b, n, executorService);
-            return backwardSubstitution(a, b, n);
+            return backwardSubstitution(a, b, n, executorService);
         } finally {
             executorService.shutdown();
         }
@@ -85,17 +85,7 @@ public class GaussianEliminationParallel implements LinearSystemSolver {
                 });
             }
 
-            try {
-                List<Future<Void>> futures = executorService.invokeAll(tasks);
-                for (Future<Void> future : futures) {
-                    future.get();
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Parallel execution was interrupted.", e);
-            } catch (ExecutionException e) {
-                throw new RuntimeException("Error during parallel elimination.", e);
-            }
+            invokeAll(executorService, tasks, "Error during parallel forward elimination.");
         }
     }
 
@@ -140,24 +130,105 @@ public class GaussianEliminationParallel implements LinearSystemSolver {
         return pivotRow;
     }
 
-    private double[] backwardSubstitution(double[][] a, double[] b, int n) {
+    private double[] backwardSubstitution(
+            double[][] a,
+            double[] b,
+            int n,
+            ExecutorService executorService
+    ) {
         double[] x = new double[n];
 
         for (int i = n - 1; i >= 0; i--) {
             double[] row = a[i];
-            double sum = 0.0;
-
-            for (int j = i + 1; j < n; j++) {
-                sum += row[j] * x[j];
-            }
 
             if (Math.abs(row[i]) < EPSILON) {
                 throw new IllegalArgumentException("The system has no unique solution.");
+            }
+
+            int columnsToProcess = n - (i + 1);
+            double sum;
+
+            if (!config.isParallelBackwardSubstitution()
+                    || columnsToProcess < config.getMinColumnsForParallelBackward()) {
+                sum = computeSequentialSum(row, x, i + 1, n);
+            } else {
+                sum = computeParallelSum(row, x, i + 1, n, executorService);
             }
 
             x[i] = (b[i] - sum) / row[i];
         }
 
         return x;
+    }
+
+    private double computeSequentialSum(double[] row, double[] x, int start, int end) {
+        double sum = 0.0;
+        for (int j = start; j < end; j++) {
+            sum += row[j] * x[j];
+        }
+        return sum;
+    }
+
+    private double computeParallelSum(
+            double[] row,
+            double[] x,
+            int start,
+            int end,
+            ExecutorService executorService
+    ) {
+        int length = end - start;
+        int taskCount = Math.min(config.getThreadCount(), length);
+        int columnsPerTask = (length + taskCount - 1) / taskCount;
+
+        List<Callable<Double>> tasks = new ArrayList<>(taskCount);
+
+        for (int taskIndex = 0; taskIndex < taskCount; taskIndex++) {
+            int chunkStart = start + taskIndex * columnsPerTask;
+            int chunkEnd = Math.min(chunkStart + columnsPerTask, end);
+
+            if (chunkStart >= chunkEnd) {
+                continue;
+            }
+
+            tasks.add(() -> {
+                double partialSum = 0.0;
+                for (int j = chunkStart; j < chunkEnd; j++) {
+                    partialSum += row[j] * x[j];
+                }
+                return partialSum;
+            });
+        }
+
+        try {
+            List<Future<Double>> futures = executorService.invokeAll(tasks);
+            double total = 0.0;
+            for (Future<Double> future : futures) {
+                total += future.get();
+            }
+            return total;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Parallel backward substitution was interrupted.", e);
+        } catch (ExecutionException e) {
+            throw new RuntimeException("Error during parallel backward substitution.", e);
+        }
+    }
+
+    private void invokeAll(
+            ExecutorService executorService,
+            List<Callable<Void>> tasks,
+            String errorMessage
+    ) {
+        try {
+            List<Future<Void>> futures = executorService.invokeAll(tasks);
+            for (Future<Void> future : futures) {
+                future.get();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Parallel execution was interrupted.", e);
+        } catch (ExecutionException e) {
+            throw new RuntimeException(errorMessage, e);
+        }
     }
 }
